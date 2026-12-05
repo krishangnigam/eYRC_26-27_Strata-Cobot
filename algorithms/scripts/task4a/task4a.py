@@ -49,6 +49,7 @@
 
 ################### IMPORT MODULES #######################
 
+import os
 import sys
 import math
 from collections import deque
@@ -208,6 +209,11 @@ class ore_tf(Node):
             self.declare_parameter('use_sim_time', False)
         self.declare_parameter('show_window', True)
         self.show_window = bool(self.get_parameter('show_window').value)
+        if self.show_window and not os.environ.get('DISPLAY'):
+            # Without a display (the Remote Labs run bar, an evaluation) Qt aborts the whole
+            # process when a window opens, before any transform is published.
+            self.get_logger().warn('No DISPLAY: running without the detection window')
+            self.show_window = False
 
         # Best-effort subscriptions receive from a camera publishing either best-effort or
         # reliable; a reliable subscription would get nothing from a best-effort camera.
