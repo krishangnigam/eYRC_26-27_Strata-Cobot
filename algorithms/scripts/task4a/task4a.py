@@ -59,6 +59,7 @@ import rclpy
 import tf2_ros
 from rclpy.node import Node
 from rclpy.time import Time
+from rclpy.qos import qos_profile_sensor_data
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import TransformStamped
 from sensor_msgs.msg import CameraInfo, Image
@@ -208,9 +209,11 @@ class ore_tf(Node):
         self.declare_parameter('show_window', True)
         self.show_window = bool(self.get_parameter('show_window').value)
 
-        self.create_subscription(Image, color_topic, self.colorimagecb, 10)
-        self.create_subscription(Image, depth_topic, self.depthimagecb, 10)
-        self.create_subscription(CameraInfo, camera_info_topic, self.caminfocb, 10)
+        # Best-effort subscriptions receive from a camera publishing either best-effort or
+        # reliable; a reliable subscription would get nothing from a best-effort camera.
+        self.create_subscription(Image, color_topic, self.colorimagecb, qos_profile_sensor_data)
+        self.create_subscription(Image, depth_topic, self.depthimagecb, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, camera_info_topic, self.caminfocb, qos_profile_sensor_data)
 
         self.bridge = CvBridge()
         self.tf_buffer = tf2_ros.buffer.Buffer()
