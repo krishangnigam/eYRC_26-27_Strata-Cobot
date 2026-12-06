@@ -21,7 +21,7 @@
 #                     detect_ores, quat_rotate, ore_tf.__init__, ore_tf.depthimagecb,
 #                     ore_tf.colorimagecb, ore_tf.caminfocb, ore_tf._on_mouse,
 #                     ore_tf._camera_to_base, ore_tf._face_depth, ore_tf._match,
-#                     ore_tf.process_image, ore_tf.publish_ores, ore_tf._show, main
+#                     ore_tf._select_ores, ore_tf.process_image, ore_tf.publish_ores, ore_tf._show, main
 # Nodes:
 #                     Publishing Topics  - [ /tf ]
 #                     Subscribing Topics - [ /camera/camera/color/image_raw,
@@ -61,6 +61,7 @@ import tf2_ros
 from rclpy.node import Node
 from rclpy.time import Time
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.executors import ExternalShutdownException
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import TransformStamped
 from sensor_msgs.msg import CameraInfo, Image
@@ -105,7 +106,11 @@ workspace_z = (-0.50, 0.30)          # wide until the real arena height is known
 # Tracking in base_link.
 match_dist_m = 0.06              # a detection this close to a track is that track
 confirm_hits = 4                 # detections before a track is published
-max_tracks_per_type = 2          # two ores of each kind
+max_tracks_per_type = 2          # two ores of each kind are published
+max_candidates_per_type = 6      # but this many candidates are tracked, so a look-alike
+                                 # (a marker, tape) cannot take an ore's place
+plane_tol_m = 0.03               # published ores lie within this of the ores' common height
+stale_misses = 50                # a candidate unseen for this many frames (10 s) is dropped
 track_history = 25               # positions kept per track; their median is published
 min_depth_pixels = 15            # valid depth pixels needed inside a face
 
@@ -362,11 +367,12 @@ class ore_tf(Node):
         for ti, track in enumerate(tracks):
             if ti not in used_tracks:
                 track['misses'] += 1
-        # An unconfirmed track that keeps disappearing was noise
-        tracks[:] = [t for t in tracks if t['confirmed'] or t['misses'] <= 3]
+        # An unconfirmed track that keeps disappearing was noise; a confirmed one long unseen is gone
+        tracks[:] = [t for t in tracks
+                     if (t['misses'] <= 3) or (t['confirmed'] and t['misses'] <= stale_misses)]
 
         for pi, point in enumerate(points):
-            if pi in used_points or len(tracks) >= max_tracks_per_type:
+            if pi in used_points or len(tracks) >= max_candidates_per_type:
                 continue
             tracks.append({'history': deque([point], maxlen=track_history),
                            'hits': 1, 'misses': 0, 'confirmed': False, 'id': None})
@@ -374,31 +380,49 @@ class ore_tf(Node):
         for track in tracks:
             if not track['confirmed'] and track['hits'] >= confirm_hits:
                 track['confirmed'] = True
-        self._number_tracks(ore_type)
 
 
-    def _number_tracks(self, ore_type):
+    def _select_ores(self):
         '''
-        Description:    Gives the two confirmed ores of a type the numbers 1 and 2 by a fixed
-                        rule: the one with the smaller y in base_link is 1. A number, once
-                        given, does not change.
+        Description:    Chooses, for each ore type, the two candidates that are published.
+                        Every ore lies on the same surface, so candidates are kept only when
+                        their height is within plane_tol_m of the median height of all
+                        confirmed candidates; among those, the ones already published stay,
+                        and the most often seen fill the rest. Of two newly chosen ores, the
+                        one with the smaller y in base_link is number 1; a number, once given,
+                        stays with its ore.
         '''
-        confirmed = [t for t in self.ore_tracks[ore_type] if t['confirmed']]
-        taken = {t['id'] for t in confirmed if t['id'] is not None}
-        new = [t for t in confirmed if t['id'] is None]
-        if not new:
+        def centre(track):
+            return np.median(np.array(track['history']), axis=0)
+
+        heights = [float(centre(t)[2]) for ore_type in ore_types
+                   for t in self.ore_tracks[ore_type] if t['confirmed']]
+        if not heights:
             return
-        if len(confirmed) == 2 and not taken:
-            confirmed.sort(key=lambda t: float(np.median(np.array(t['history']), axis=0)[1]))
-            confirmed[0]['id'], confirmed[1]['id'] = 1, 2
-        else:
+        plane_z = float(np.median(heights))
+
+        for ore_type in ore_types:
+            confirmed = [t for t in self.ore_tracks[ore_type] if t['confirmed']]
+            on_plane = [t for t in confirmed if abs(float(centre(t)[2]) - plane_z) <= plane_tol_m]
+            keep = [t for t in on_plane if t['id'] is not None]
+            rest = sorted((t for t in on_plane if t['id'] is None), key=lambda t: -t['hits'])
+            chosen = (keep + rest)[:max_tracks_per_type]
+
+            for track in confirmed:
+                if track not in chosen and track['id'] is not None:
+                    point = centre(track)
+                    self.get_logger().warn(f'{ore_type}_{track["id"]} dropped: at '
+                                           f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}), '
+                                           f'off the ores\' height {plane_z:.3f}')
+                    track['id'] = None
+            taken = {t['id'] for t in chosen if t['id'] is not None}
+            new = sorted((t for t in chosen if t['id'] is None), key=lambda t: float(centre(t)[1]))
             for track in new:
                 track['id'] = 1 if 1 not in taken else 2
                 taken.add(track['id'])
-        for track in new:
-            point = np.median(np.array(track['history']), axis=0)
-            self.get_logger().info(f'{ore_type}_{track["id"]} confirmed at '
-                                   f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f})')
+                point = centre(track)
+                self.get_logger().info(f'{ore_type}_{track["id"]} confirmed at '
+                                       f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f})')
 
 
     def process_image(self):
@@ -441,11 +465,12 @@ class ore_tf(Node):
 
         for ore_type in ore_types:
             self._match(ore_type, points_by_type[ore_type])
+        self._select_ores()
 
         self.last_detections = detections
         self.frames_processed += 1
         if self.frames_processed % 25 == 0:
-            counts = {t: sum(1 for k in self.ore_tracks[t] if k['confirmed']) for t in ore_types}
+            counts = {t: sum(1 for k in self.ore_tracks[t] if k['id'] is not None) for t in ore_types}
             self.get_logger().info(f'Faces this frame: {len(detections)}; confirmed: {counts}')
         if self.show_window:
             self._show(frame, detections)
@@ -508,8 +533,8 @@ def main():
     node = ore_tf()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass                                    # Ctrl+C, or the Remote Labs Stop button
     finally:
         node.destroy_node()
         cv2.destroyAllWindows()
